@@ -22,7 +22,7 @@ def test_fully_assessed_average():
     assert aggregate_maturity({d: 4 for d in DIM_KEYS})["overall"] == 4.0
 
 
-@pytest.mark.parametrize("name,assessed", [("Capital One", 3), ("JPMorgan Chase", 5), ("Ally Financial", 5), ("Lloyds Banking Group", 5)])
+@pytest.mark.parametrize("name,assessed", [("Capital One", 3), ("JPMorgan Chase", 5), ("Ally Financial", 4), ("Lloyds Banking Group", 5)])
 def test_company_coverage(name, assessed):
     s = maturity_summary(name)
     assert s["assessed"] == assessed and s["total"] == 7

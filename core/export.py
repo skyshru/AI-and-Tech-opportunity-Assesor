@@ -13,9 +13,12 @@ from openpyxl.utils import get_column_letter
 
 from .assumptions import (ALL_ASSUMPTIONS, COST_PER_HOUR_SPEC, GLOBAL_ASSUMPTIONS, HEADROOM_BASIS,
                           USE_CASE_ASSUMPTIONS)
-from .data import COMPANIES, DIM_KEYS, DIM_LABEL, KIND_LABEL, NOT_ASSESSED, SOURCES, USE_CASES
+from .audit import audit_trail, model_checks, trail_value
+from .data import COMPANIES, DIM_KEYS, DIM_LABEL, KIND_LABEL, NOT_ASSESSED, REVIEW_LABEL, SOURCES, USE_CASES
 from .model import (BASES, Config, confidence_for, headroom_prior, maturity_summary, priority, sensitivity,
                     value_case)
+from .roadmap import EXTRA_DEPENDENCIES, roadmap
+from .uncertainty import simulate
 
 NAVY = "0B2545"
 HEAD = PatternFill("solid", fgColor=NAVY)
@@ -66,7 +69,7 @@ def build_workbook(cfg: Config) -> bytes:
         (DISCLAIMER, False),
         ("Yellow cells are inputs. Totals, NPV, ROI and the priority score are live formulas. The Reconciliation sheet "
          "compares them with the application's results.", False),
-        ("Sheets: Assumptions | Headroom | Maturity | Value Model | Priority | Sensitivity | Reconciliation | Sources", False),
+        ("Sheets: Assumptions | Headroom | Maturity | Value Model | Priority | Sensitivity | Audit Trail | Uncertainty | Model Checks | Delivery Sequence | Reconciliation | Sources", False),
     ]
     for i, (t, b) in enumerate(lines, 1):
         c = ws.cell(row=i, column=1, value=t)
@@ -235,6 +238,93 @@ def build_workbook(cfg: Config) -> bytes:
         row += 1
     _widths(wsn, [46, 12, 14, 14, 16, 16, 12])
 
+    # ---------------------------------------------------------------- Audit Trail
+    wt = wb.create_sheet("Audit Trail")
+    _header(wt, 1, ["Use case", "Step", "Section", "Item", "Formula", "Substitution", "Value", "Unit", "Type", "Basis"])
+    audit_npv = 0.0
+    for uc in USE_CASES:
+        trail = audit_trail(cfg, uc)
+        audit_npv += float(trail_value(trail, f"npv_{cfg.basis}"))
+        for _, t in trail.iterrows():
+            val = None if t["Value"] != t["Value"] else t["Value"]       # NaN -> blank
+            wt.append([USE_CASES[uc]["name"], int(t["Step"]), t["Section"], t["Item"], t["Formula"], t["Substitution"], val, t["Unit"],
+                       t["Type"], t["Basis"]])
+    for row in wt.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = WRAP
+        row[6].number_format = "#,##0.00"
+    _widths(wt, [30, 7, 12, 52, 44, 46, 18, 22, 22, 90])
+    wt.freeze_panes = "A2"
+
+    # ---------------------------------------------------------------- Uncertainty
+    sim = simulate(cfg)
+    wu = wb.create_sheet("Uncertainty")
+    wu["A1"] = (f"{sim['n']:,} draws, seed {sim['seed']}, {sim['n_varied']} assumptions varied together (triangular, +/-{sim['band']:.0%} around current values, "
+                "limited to allowed ranges; headroom across its evidence-based range). Values are static results of the app's simulation. "
+                "This is a stress test of assumptions, not a statistical confidence interval or a forecast.")
+    wu["A1"].alignment = WRAP
+    wu["A1"].fill = NOTE
+    wu.merge_cells("A1:J1")
+    wu.row_dimensions[1].height = 55
+    cols_u = ["Use case", "Base-case rank", "Base-case NPV ($M)", "NPV P10 ($M)", "NPV median ($M)", "NPV P90 ($M)", "Probability NPV > 0",
+              "Probability ranked #1", "Probability in top 3", "Median rank"]
+    _header(wu, 3, cols_u)
+    for i, (_, r_) in enumerate(sim["summary"].iterrows()):
+        for j, k in enumerate(cols_u, 1):
+            c = wu.cell(row=4 + i, column=j, value=r_[k] if not hasattr(r_[k], "item") else r_[k].item())
+            if k.startswith("Probability"):
+                c.number_format = "0%"
+            elif "NPV" in k:
+                c.number_format = "0.00"
+    _widths(wu, [34, 14, 18, 14, 16, 14, 18, 20, 20, 12])
+
+    # ---------------------------------------------------------------- Model Checks
+    wc = wb.create_sheet("Model Checks")
+    _header(wc, 1, ["Scope", "Check", "Status", "Detail"])
+    for _, r_ in model_checks(cfg).iterrows():
+        wc.append([r_["Scope"], r_["Check"], r_["Status"], r_["Detail"]])
+    for row in wc.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = WRAP
+    _widths(wc, [34, 50, 10, 120])
+
+    # ---------------------------------------------------------------- Delivery Sequence
+    rm = roadmap(cfg, prio)
+    wd = wb.create_sheet("Delivery Sequence")
+    wd["A1"] = ("Rules-based planning heuristic, not an optimised schedule. Start, duration and latest finish are inputs from the app; finish, latest start, slack and the critical flag are "
+                f"live formulas. Max parallel pilots: {cfg.max_parallel}. Optional planning dependencies: "
+                + (", ".join(EXTRA_DEPENDENCIES[k][0] for k in cfg.extra_deps if k in EXTRA_DEPENDENCIES) or "none") + ".")
+    wd["A1"].alignment = WRAP
+    wd["A1"].fill = NOTE
+    wd.merge_cells("A1:N1")
+    wd.row_dimensions[1].height = 45
+    _header(wd, 3, ["ID", "Workstream", "Stage", "Owner", "Start month", "Duration (months)", "Finish month", "Latest finish month", "Latest start month",
+                    "Slack (months)", "Critical", "Predecessors", "Dependency types", "Why here"])
+    plan_ = rm["plan"]
+    for i, (_, t) in enumerate(plan_.iterrows()):
+        r = 4 + i
+        vals = {1: t["ID"], 2: t["Workstream"], 3: t["Stage"], 4: t["Owner"], 5: int(t["Start month"]), 6: int(t["Duration (months)"]),
+                7: f"=E{r}+F{r}", 8: int(t["Latest finish month"]), 9: f"=H{r}-F{r}", 10: f"=I{r}-E{r}", 11: f'=IF(J{r}=0,"yes","no")',
+                12: t["Predecessors"], 13: t["Dependency types"], 14: t["Why here"]}
+        for c, v in vals.items():
+            wd.cell(row=r, column=c, value=v).alignment = WRAP
+        wd.cell(row=r, column=5).fill = INPUT
+        wd.cell(row=r, column=6).fill = INPUT
+    last_d = 3 + len(plan_)
+    wd.cell(row=last_d + 2, column=1, value="Plan length (months)").font = Font(bold=True)
+    wd.cell(row=last_d + 2, column=2, value=f"=MAX(G4:G{last_d})" if len(plan_) else 0)
+    wd.cell(row=last_d + 3, column=1, value="Critical path (one longest chain)").font = Font(bold=True)
+    wd.cell(row=last_d + 3, column=2, value=" -> ".join(rm["summary"]["path"]) or "n/a")
+    er = last_d + 5
+    wd.cell(row=er, column=1, value="Dependencies").font = Font(bold=True)
+    _header(wd, er + 1, ["From", "To", "Type", "From workstream", "To workstream"])
+    for k, (_, e) in enumerate(rm["edges"].iterrows()):
+        for c, v in enumerate([e["From"], e["To"], e["Type"], e["From name"], e["To name"]], 1):
+            wd.cell(row=er + 2 + k, column=c, value=v)
+    _widths(wd, [8, 56, 18, 34, 12, 14, 14, 16, 16, 14, 10, 18, 40, 90])
+    wd.freeze_panes = "A4"
+    plan_end_row = last_d + 2
+
     # ---------------------------------------------------------------- Reconciliation
     wr = wb.create_sheet("Reconciliation")
     _header(wr, 1, ["Check", "Excel (formula)", "Application", "Difference"])
@@ -242,19 +332,21 @@ def build_workbook(cfg: Config) -> bytes:
     wr.append(["Total NPV, selected basis ($)", f"=SUM('Value Model'!Z{row0}:Z{row0 + n - 1})", sum(value_case(cfg, u)["npv"] for u in USE_CASES), "=B3-C3"])
     wr.append(["Total priority score, all use cases", f"=SUM(Priority!F9:F{8 + len(prio)})", float(prio["Priority score"].sum()), "=B4-C4"])
     wr.append(["Dimensions assessed", f"=COUNT(Maturity!B4:B{3 + len(DIM_KEYS)})", summary["assessed"], "=B5-C5"])
-    for rr in range(2, 6):
+    wr.append(["Total NPV per audit trail, selected basis ($)", f"=SUM('Value Model'!Z{row0}:Z{row0 + n - 1})", audit_npv, "=B6-C6"])
+    wr.append(["Plan length (months)", f"='Delivery Sequence'!B{plan_end_row}", rm["summary"]["project_months"], "=B7-C7"])
+    for rr in range(2, 8):
         wr.cell(row=rr, column=2).number_format = "#,##0.00"
         wr.cell(row=rr, column=3).number_format = "#,##0.00"
         wr.cell(row=rr, column=4).number_format = "0.0000"
-    wr["A7"] = "Differences should be zero (allow rounding at the fourth decimal place). Open in Excel to recalculate the formulas."
+    wr["A9"] = "Differences should be zero (allow rounding at the fourth decimal place). Open in Excel to recalculate the formulas."
     _widths(wr, [40, 22, 22, 16])
 
     # ---------------------------------------------------------------- Sources
     wsrc = wb.create_sheet("Sources")
-    _header(wsrc, 1, ["ID", "Title", "Type", "Origin group", "Published", "Accessed", "Full text reviewed", "URL", "Note"])
+    _header(wsrc, 1, ["ID", "Title", "Type", "Origin group", "Published", "Accessed", "Reviewed", "URL", "Note"])
     for k, s in SOURCES.items():
         wsrc.append([k, s["title"], KIND_LABEL[s["kind"]], s["origin"], s["published"] or "not verified", s["accessed"],
-                     "yes" if s["full_text_reviewed"] else "no (search-result summary)", s["url"], s["note"]])
+                     REVIEW_LABEL[s["review"]], s["url"], s["note"]])
     _widths(wsrc, [7, 80, 22, 24, 14, 12, 24, 100, 70])
 
     buf = io.BytesIO()
