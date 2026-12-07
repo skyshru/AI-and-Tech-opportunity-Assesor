@@ -1,13 +1,12 @@
 """TechValue Lens analytical engine. Deterministic functions only; no UI code.
 
 Contents: configuration, maturity aggregation, feasibility, headroom, value model,
-sensitivity, prioritisation and a rules-based roadmap.
+sensitivity and prioritisation. The roadmap lives in core/roadmap.py.
 """
 from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from datetime import date
 
 import pandas as pd
 
@@ -18,9 +17,10 @@ from .evidence import assess_confidence
 
 HOURS_PER_FTE = 1800            # productive hours per full-time equivalent (for FTE-equivalent reporting only)
 BUILD_REFERENCE_EMPLOYEES = 50_000
-LONDON_LABOUR_COST_GBP = 45.70  # ONS financial & insurance labour cost per hour (period unconfirmed), source S32
 DEFAULT_WEIGHTS = {"Value": 40, "Feasibility": 25, "Risk": 20, "Speed": 15}
 BASES = {"cash": "Cash savings only", "total": "Cash savings + redeployed capacity"}
+_G_DEFAULTS = defaults_global()
+_UC_DEFAULTS = defaults_uc()
 
 
 # ---------------------------------------------------------------- configuration
@@ -37,16 +37,17 @@ class Config:
     weights: dict = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
     basis: str = "total"
     max_parallel: int = 2
+    extra_deps: list = field(default_factory=list)   # optional planning dependencies, e.g. 'uc2<-uc1'
 
     def g(self) -> dict:
-        out = defaults_global()
+        out = dict(_G_DEFAULTS)
         out.update(self.globals_)
         if "cost_per_hour" not in out or out.get("cost_per_hour") is None:
-            out["cost_per_hour"] = default_cost_per_hour(self.company, out["fx_usd_per_gbp"])
+            out["cost_per_hour"] = default_cost_per_hour(self.company)
         return out
 
     def p(self, uc: str) -> dict:
-        out = defaults_uc()[uc]
+        out = dict(_UC_DEFAULTS[uc])
         out.update(self.params.get(uc, {}))
         return out
 
@@ -69,10 +70,9 @@ class Config:
         return c
 
 
-def default_cost_per_hour(company: str, fx: float) -> float:
+def default_cost_per_hour(company: str) -> float:
+    """One placeholder for every organisation (USD). No sourced, current per-organisation figure is available."""
     from .assumptions import COST_PER_HOUR_DEFAULT_USD
-    if COMPANIES[company]["currency"] == "GBP":
-        return round(LONDON_LABOUR_COST_GBP * fx, 2)
     return COST_PER_HOUR_DEFAULT_USD
 
 
@@ -303,7 +303,7 @@ def sensitivity(cfg: Config, uc: str, pct: float = 0.20) -> pd.DataFrame:
         lo, hi = _flex(a.low, a.high, cur, pct)
         add(a.name, a.key, "Use case", lo, hi, lambda v, k=a.key: cfg.with_param(uc, k, v))
     for a in GLOBAL_ASSUMPTIONS:
-        if a.key in ("ramp_y1", "ramp_y2", "ramp_y3", "assumed_level", "fx_usd_per_gbp", "weeks_per_year"):
+        if a.key in ("ramp_y1", "ramp_y2", "ramp_y3", "assumed_level", "weeks_per_year"):
             continue
         cur = cfg.g()[a.key]
         lo, hi = _flex(a.low, a.high, cur, pct)
@@ -358,22 +358,47 @@ def normalise_weights(weights: dict) -> tuple[dict, str | None]:
     return {k: v / total for k, v in clean.items()}, None
 
 
+def _gov_level(company: str) -> float:
+    g = scores_for(company)["gov"]
+    return g if g is not None else 3     # no mitigation credit without an assessed governance level
+
+
+def score_parts(uc: str, npv_m: float, max_positive_npv_m: float, feasibility_pts: float, gov: float) -> dict:
+    """The four 0-100 scores for one use case. Single definition shared by the ranking table and the simulation."""
+    u = USE_CASES[uc]
+    eff_risk = min(5.0, max(1.0, u["inherent_risk"] - 0.5 * (gov - 3)))
+    value = 0.0 if max_positive_npv_m <= 0 else max(0.0, npv_m) / max_positive_npv_m * 100
+    return {"Value score": value, "Feasibility score": feasibility_pts, "Risk score": 100 * (5 - eff_risk) / 4,
+            "Speed score": max(0.0, 100 * (1 - u["months_to_value"] / 24)), "Effective risk (1-5)": eff_risk}
+
+
 def _score_components(cfg: Config, vt: pd.DataFrame) -> pd.DataFrame:
-    scores = scores_for(cfg.company)
-    gov = scores["gov"] if scores["gov"] is not None else 3     # no mitigation credit without evidence
-    positives = vt["NPV ($M)"].clip(lower=0)
-    max_npv = positives.max()
+    gov = _gov_level(cfg.company)
+    max_npv = vt["NPV ($M)"].clip(lower=0).max()
     rows = []
     for _, r in vt.iterrows():
-        u = USE_CASES[r["uc"]]
-        eff_risk = min(5.0, max(1.0, u["inherent_risk"] - 0.5 * (gov - 3)))
-        s_value = 0.0 if max_npv <= 0 else max(0.0, r["NPV ($M)"]) / max_npv * 100
+        parts = score_parts(r["uc"], r["NPV ($M)"], max_npv, r["Feasibility"], gov)
         rows.append({"uc": r["uc"], "Use case": r["Use case"], "NPV ($M)": r["NPV ($M)"],
-                     "Value status": "Positive NPV" if r["NPV ($M)"] > 0 else "Negative NPV",
-                     "Value score": s_value, "Feasibility score": r["Feasibility"],
-                     "Risk score": 100 * (5 - eff_risk) / 4, "Speed score": max(0.0, 100 * (1 - u["months_to_value"] / 24)),
-                     "Effective risk (1-5)": eff_risk, "Months to first value": u["months_to_value"]})
+                     "Value status": "Positive NPV" if r["NPV ($M)"] > 0 else "Negative NPV", **parts,
+                     "Months to first value": USE_CASES[r["uc"]]["months_to_value"]})
     return pd.DataFrame(rows)
+
+
+def priority_ranks_fast(cfg: Config, weights: dict | None = None) -> tuple[dict, dict]:
+    """(uc -> rank, uc -> NPV in $M), computed without pandas. Matches priority_table (same scores, same tie-break on NPV)."""
+    w, _ = normalise_weights(cfg.weights if weights is None else weights)
+    gov = _gov_level(cfg.company)
+    vals = {uc: value_case(cfg, uc) for uc in USE_CASES}
+    npv_m = {uc: v["npv"] / 1e6 for uc, v in vals.items()}
+    max_pos = max(0.0, max(npv_m.values()))
+    scored = []
+    for uc, v in vals.items():
+        p = score_parts(uc, npv_m[uc], max_pos, v["feasibility"]["point"], gov)
+        total = (w["Value"] * p["Value score"] + w["Feasibility"] * p["Feasibility score"] + w["Risk"] * p["Risk score"]
+                 + w["Speed"] * p["Speed score"])
+        scored.append((total, npv_m[uc], uc))
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return {uc: i + 1 for i, (_, _, uc) in enumerate(scored)}, npv_m
 
 
 def _combine(comp: pd.DataFrame, w: dict) -> pd.DataFrame:
@@ -417,112 +442,3 @@ def rank_under_weightings(cfg: Config) -> pd.DataFrame:
     df = pd.DataFrame(out)
     df.index.name = "Use case"
     return df.sort_values("Your weights").reset_index()
-
-
-# ---------------------------------------------------------------- roadmap (rules-based planning heuristic)
-ENABLERS = {
-    "tech": ("Platform & integration foundations", "CIO / Head of Architecture", "Reference architecture, API access to core systems, secure AI platform"),
-    "data": ("Data quality, catalogue & access controls", "Chief Data Officer", "Critical data domains owned, catalogued and permissioned"),
-    "gov": ("AI governance & model-risk controls", "Chief Risk Officer", "Approved AI policy, review gates, monitoring and audit trail"),
-    "talent": ("Skills & capacity build", "CHRO / Head of AI", "Hiring plan and upskilling for builders and business owners"),
-    "opmodel": ("AI operating model & funding", "COO / Transformation Office", "Central platform team, business sponsors, benefit tracking"),
-    "adoption": ("Change management & training", "Business unit heads", "Champions network, training, usage dashboards"),
-}
-GATE_RISK_THRESHOLD = 3.5
-SCALE_MONTHS = 6
-VALIDATE_MONTHS = 2
-
-
-def roadmap(cfg: Config, prio: pd.DataFrame | None = None, start: date = date(2027, 1, 1)) -> dict:
-    """Sequence use cases with a transparent rule set (NOT an optimised schedule):
-    1. Only use cases with positive NPV on the selected basis are scheduled; the rest are held for re-testing.
-    2. Each use case lists the capability levels it requires. A requirement is MET, a GAP (assessed below the level)
-       or UNKNOWN (dimension not assessed). A gap creates a foundation workstream; unknown creates a short validation step.
-    3. A use case cannot start until its foundation or validation work is finished.
-    4. High-risk use cases pass a one-month governance gate first.
-    5. At most `max_parallel` use-case pilots run at the same time, in priority order.
-    """
-    prio = prio if prio is not None else priority_table(cfg)
-    scores = scores_for(cfg.company)
-    rows, trace = [], []
-    ts = lambda m: pd.Timestamp(start) + pd.DateOffset(months=int(m))
-
-    def add(stage, kind, item, owner, s, dur, dep, risk, success, why):
-        rows.append({"Workstream": item, "Type": kind, "Stage": stage, "Owner": owner, "Start month": s, "Duration (months)": dur,
-                     "Start": ts(s), "Finish": ts(s + dur), "Depends on": dep, "Key risk": risk, "Success measure": success,
-                     "Why here": why})
-
-    sched = prio[prio["NPV ($M)"] > 0]
-    held = prio[prio["NPV ($M)"] <= 0]
-
-    # foundation / validation workstreams needed by any scheduled use case
-    needed: dict[str, dict] = {}
-    for _, r in sched.iterrows():
-        for dim, lvl in USE_CASES[r["uc"]]["requires"].items():
-            sc = scores[dim]
-            if sc is not None and sc >= lvl:
-                continue
-            kind = "unknown" if sc is None else "gap"
-            gap = 0 if sc is None else lvl - sc
-            cur = needed.get(dim)
-            if cur is None or (cur["kind"] == "unknown" and kind == "gap"):
-                needed[dim] = {"kind": kind, "gap": gap, "req": lvl}
-            elif kind == "gap":
-                cur["gap"] = max(cur["gap"], gap)
-                cur["req"] = max(cur["req"], lvl)
-    enabler_finish: dict[str, int] = {}
-    for dim, n in needed.items():
-        name, owner, success = ENABLERS[dim]
-        if n["kind"] == "gap":
-            dur = 3 + 3 * n["gap"]
-            add("Build foundation", "Foundation", name, owner, 0, dur, "Executive sponsorship",
-                f"Assessed level {scores[dim]} is below the level required by scheduled use cases", success,
-                f"{DIM_LABEL[dim]} assessed at level {scores[dim]}; scheduled use cases need level {n['req']}")
-        else:
-            dur = VALIDATE_MONTHS
-            add("Validate", "Validation", f"Validate {DIM_LABEL[dim]} capability (internal assessment)", owner, 0, dur,
-                "Access to internal data", "Public evidence is insufficient; the capability may already be adequate or may need a foundation build",
-                "Internal assessment completed and level agreed", f"{DIM_LABEL[dim]} was not assessable from public evidence")
-        enabler_finish[dim] = dur
-
-    # schedule use cases in priority order, limited parallel pilots
-    pilots: list[tuple[int, int]] = []
-    for _, r in sched.iterrows():
-        u = USE_CASES[r["uc"]]
-        ready = max([enabler_finish.get(d, 0) for d in u["requires"]] + [0])
-        gate = 1 if r["Effective risk (1-5)"] >= GATE_RISK_THRESHOLD else 0
-        t = ready + gate
-        dur = u["months_to_value"]
-        while sum(1 for (a, b) in pilots if a < t + dur and t < b) >= cfg.max_parallel:
-            t += 1
-        pilots.append((t, t + dur))
-        waits = [d for d in u["requires"] if d in enabler_finish]
-        dep = u["depends"] + ("; " + ", ".join(DIM_LABEL[d] for d in waits) + " work" if waits else "")
-        if gate:
-            add("Governance gate", "Use case", f"{u['short']}: risk review", u["owner"], ready, gate, dep, u["risks"], "Risk review signed off",
-                f"Effective risk {r['Effective risk (1-5)']:.1f} is at or above {GATE_RISK_THRESHOLD}")
-        why = f"Priority rank {r['Rank']}. " + (f"Waits {ready} months for foundation/validation work. " if ready else "No foundation work required. ")
-        if t > ready + gate:
-            why += f"Delayed {t - ready - gate} months by the limit of {cfg.max_parallel} parallel pilots."
-        add("Pilot", "Use case", f"{u['short']}: build & pilot", u["owner"], t, dur, dep, u["risks"], u["kpis"], why)
-        add("Scale", "Use case", f"{u['short']}: scale", u["owner"], t + dur, SCALE_MONTHS, "Pilot meets success measures",
-            u["risks"], u["kpis"], "Scale only if the pilot meets its success measures")
-
-    for _, r in prio.iterrows():
-        u = USE_CASES[r["uc"]]
-        for dim, lvl in u["requires"].items():
-            sc = scores[dim]
-            status = "Unknown (not assessed)" if sc is None else ("Met" if sc >= lvl else "Gap")
-            action = ("None" if status == "Met" else
-                      "Validate internally" if status.startswith("Unknown") else "Build foundation")
-            trace.append({"Rank": r["Rank"], "Use case": u["name"], "Requires": DIM_LABEL[dim], "Required level": lvl,
-                          "Assessed level": sc if sc is not None else "n/a", "Status": status,
-                          "Roadmap action": action if r["NPV ($M)"] > 0 else "Not scheduled (negative NPV)"})
-
-    held_rows = []
-    for _, r in held.iterrows():
-        drv, _ = key_driver(cfg, r["uc"])
-        held_rows.append({"Rank": r["Rank"], "Use case": r["Use case"], "NPV ($M)": r["NPV ($M)"],
-                          "Why held": "Negative NPV on current assumptions", "Biggest value driver to re-test": drv})
-    return {"plan": pd.DataFrame(rows), "held": pd.DataFrame(held_rows), "trace": pd.DataFrame(trace),
-            "label": "Rules-based planning heuristic. It is not an optimised or validated schedule."}

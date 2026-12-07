@@ -38,12 +38,12 @@ Four publicly listed financial-services organisations, chosen for varied size an
 
 | Organisation | Segment | Employees used (default) | Headcount status | Dimensions assessed |
 |---|---|---|---|---|
-| Capital One | US consumer bank and card issuer | 52,600 (31 Dec 2024) | Company-reported | 3 of 7 |
-| JPMorgan Chase | Global universal bank | 317,233 (31 Dec 2024) | Company-reported | 5 of 7 |
-| Ally Financial | US digital direct bank | 10,700 (31 Dec 2024) | Third-party aggregator; confirm in the 10-K | 5 of 7 |
+| Capital One | US consumer bank and card issuer | 52,600 (31 Dec 2024) | Company-reported; verified | 3 of 7 |
+| JPMorgan Chase | Global universal bank | 317,233 (31 Dec 2024) | Company-reported; verified | 5 of 7 |
+| Ally Financial | US digital direct bank | 10,700 (31 Dec 2024) | Third-party aggregator; not confirmed | 4 of 7 |
 | Lloyds Banking Group | UK retail and commercial bank | 61,000 (31 Dec 2024, rounded) | Unresolved: sources conflict (61,228 vs over 66,000) | 5 of 7 |
 
-Employee scope is editable in the sidebar. All values are in USD; Lloyds' GBP labour-cost anchor is converted at a dated, sourced rate (see section 12).
+Employee scope is editable in the sidebar. All values are in USD with no currency conversion (see section 12).
 
 ## 5. How the assessment works
 
@@ -99,6 +99,19 @@ All figures are indicative model outputs under stated assumptions. They are not 
 - **Sensitivity**: each assumption is moved ±20% (within its allowed range) and the NPV swing is shown, so the assumptions that matter most are visible.
 - Every assumption has a name, definition, unit, default, range, type (public fact, analyst assumption, modelling heuristic) and basis in the register on page 7.
 
+**Validation and uncertainty** (Economics & Scenarios page, plus the Decision Brief):
+
+- **Calculation audit**: every number from input to NPV listed step by step, with its formula, the values substituted, its unit and whether it is a public fact, an analyst assumption, a
+  modelling heuristic or a calculation from earlier rows. Downloadable as CSV and included in the Excel appendix. Tests recompute the whole chain from the trail's own values.
+- **Feasibility audit**: for each use case, the weight, level used, whether it was assessed or a placeholder, evidence confidence and sources behind each point of the feasibility rating.
+- **Model checks**: reasonableness checks (released time as a share of staff, benefit-to-cost ratio, share of benefit that is non-cash, headroom against public evidence, feasibility resting on
+  placeholders, and for JPMorgan Chase the implied cloud spend against its reported 2025 technology budget). They flag results to review; they do not prove the model right.
+- **Break-even**: for the biggest drivers, the value at which NPV crosses zero with everything else fixed.
+- **Uncertainty**: a seeded Monte Carlo (1,000 draws, reproducible) varies every assumption together, each ±30% around its current value (headroom across its evidence-based range), and reports
+  P10 / median / P90 NPV, the probability that NPV is positive, and how often each opportunity ranks first or in the top three. The ranges are analyst-set, assumptions are drawn
+  independently, and the result is a stress test of the assumptions, not a statistical confidence interval or a forecast.
+- **Score traceability** (page 7): every capability level with its confidence, strength, direct and context-only sources, and why it is not higher.
+
 ## 9. Prioritisation methodology
 
 Four scores out of 100, combined with user-editable weights that are normalised to 100% (all-zero weights restore the defaults and show a message):
@@ -112,30 +125,42 @@ The ranking is decision support. The app shows what drives each rank, the rank u
 
 ## 10. Roadmap methodology
 
-A **rules-based planning heuristic, not an optimised or validated schedule**:
+A **rules-based planning heuristic, not an optimised or validated schedule**, built as an explicit **dependency graph** rather than a ranked list:
 
 1. Only positive-NPV opportunities are scheduled; others are held for re-testing with their biggest value driver named.
-2. Each use case lists the capability levels it needs. A requirement is *met*, a *gap* (assessed below the level) or *unknown* (not assessed).
-3. A gap creates a foundation workstream; unknown creates a short internal validation step. A use case cannot start before its foundations are done.
-4. High-risk use cases pass a one-month governance gate.
-5. A cap on parallel pilots (default 2) is applied in priority order; scale follows a pilot only if success measures are met.
-6. A traceability table links each maturity finding to the resulting roadmap action. Owners, dependencies, risks and success measures are shown per workstream.
+2. Each use case lists the capability levels it needs. A requirement is *met*, a *gap* (assessed below the level) or *unknown* (not assessed). A gap creates a **foundation** task
+   (3 months plus 3 per level of gap); unknown creates a 2-month **validation** task. A use case cannot start before those finish.
+3. High-risk use cases (effective risk ≥ 3.5) pass a one-month **governance gate**.
+4. A cap on parallel pilots (default 2, adjustable) is applied in priority order. When it delays a pilot, the graph records a **pilot-capacity** dependency on the pilot it waited for.
+5. Scale follows its pilot.
+6. Optional **planning dependencies** between use cases (for example, agent assist reuses the knowledge-assistant retrieval layer) can be switched on. They are planning assumptions about reuse,
+   not findings about any organisation, are off by default, and are ignored if the predecessor is already evidenced live at scale or is not scheduled.
+
+Every task has an ID, duration and typed predecessors. A **forward pass** gives earliest dates; a **backward pass** gives the latest dates that do not delay the end, so each task has
+**slack** and tasks with zero slack form the **critical path**. Slack is relative to this schedule and its resource assumptions. A **what-if tool** slips any task by 1-12 months and recomputes dates
+through the same graph (the end date moves by exactly the slip in excess of slack), with an indicative **value deferred** figure (scale-start shift × steady-state monthly net benefit; timing, not value lost).
+
+A traceability table links each maturity finding to the resulting roadmap action. Owners, dependencies, risks and success measures are shown per workstream, and the workbook carries the plan with
+slack and critical flags as live formulas.
 
 ## 11. Data sources and evidence limitations
 
-- 33 sources (filings, company pages, trade press, analyst write-ups, vendor case studies, data aggregators) are listed in the app with type, origin group, publication date where verifiable and access date.
-- **Only search-result summaries were reviewed, not full documents.** Primary documents should be read before relying on any figure.
+- 34 sources (filings, company pages, trade press, analyst write-ups, vendor case studies, data aggregators) are listed in the app with type, origin group, publication date where verifiable, access date and
+  **review status**: read in full, partly read, or known only from a search-result summary. Primary documents were read where reachable.
+- [docs/verification_log.md](docs/verification_log.md) records what a verification pass confirmed, what it corrected (for example Capital One's headcount, an Ally cloud claim that could not be traced, and
+  a governance level) and what is still open.
 - Several sources are vendor- or company-authored and can be promotional. Many articles have no verifiable publication date, and that is flagged rather than guessed.
 - Sources that report the same announcement are not treated as independent corroboration.
-- One Ally evidence item has an unconfirmed originating source and is flagged in the app.
+- Claims that could not be traced to a page that was read are context only and flagged "verify"; they are not used to award a level.
+- Ally's and Lloyds' headcounts are not verified against primary documents. Ally's 10-K could be read only in part and its PDF copy was blocked.
 
 ## 12. Key assumptions and caveats
 
 - **Operating volumes** (tickets, documents, cloud spend, contact-centre staff, adoption, time saved) and **unit costs** are analyst placeholders, not company data.
 - Cloud spend per employee strongly drives the cloud-cost opportunity. It is a placeholder, so validate it first.
-- **Loaded labour cost**: US default $55 per hour, an analyst judgement. For context, the BLS reports $44.67 per hour worked for all private industry (Dec 2024); a finance-sector series was not retrieved.
-  Lloyds uses the ONS financial-and-insurance labour cost of GBP 45.70 per hour (reference period not confirmed).
-- **FX**: USD per GBP 1.2528, the Federal Reserve H.10 rate for 24 Dec 2024. It is a single-day rate, not an average, and is editable.
+- **Loaded labour cost**: $55 per hour for every organisation, an analyst judgement bracketed by BLS figures for June 2026: $46.89 per hour worked for all private industry and $73.92 for finance and insurance.
+  The sector average includes senior and specialist roles, so a lower figure is used for operations-type staff. Replace it with the organisation's own cost.
+- **No currency conversion**: no current sourced UK financial-sector labour cost (the ONS series was discontinued; its last figure is from 2020) and no verified GBP/USD rate were available. Lloyds therefore uses the same USD placeholders as the US organisations, and its absolute values are indicative only.
 - Capital One's technology evidence dates from 2021; Lloyds' evidence leans on a vendor announcement.
 - Results show relative order and order of magnitude, not forecasts.
 
@@ -146,9 +171,12 @@ app.py                Streamlit interface (seven pages)
 core/data.py          sources, organisations, evidence, rubric, use cases
 core/assumptions.py   assumption registry (definition, unit, default, range, type, basis), scenarios, headroom priors
 core/evidence.py      evidence confidence scoring
-core/model.py         maturity aggregation, feasibility, value model, sensitivity, prioritisation, roadmap
+core/model.py         maturity aggregation, feasibility, value model, sensitivity, prioritisation
+core/roadmap.py       delivery sequence as a dependency graph: critical path, slack, what-if slips
+core/audit.py         calculation trail, feasibility audit, score traceability, model sanity checks
+core/uncertainty.py   seeded Monte Carlo, rank stability, break-even analysis
 core/export.py        Excel appendix built from the same configuration as the screen
-tests/                pytest suite (data integrity, evidence, maturity, feasibility, value model, ranking, roadmap, export, app smoke)
+tests/                pytest suite (data integrity, evidence, maturity, feasibility, value model, audit trail, uncertainty, ranking, roadmap and dependency graph, export, app smoke)
 ```
 
 Application logic is separate from the UI. The UI and the Excel export both consume one `Config` object, so the exported workbook uses the same employee scope, assumptions, scenario and weights as the screen.

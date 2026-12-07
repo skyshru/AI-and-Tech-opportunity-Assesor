@@ -8,7 +8,8 @@ from core.data import COMPANIES, DIM_KEYS, SOURCES, USE_CASES
 from core.export import build_workbook
 from core.model import Config, npv, priority, value_case
 
-SHEETS = ["README", "Assumptions", "Headroom", "Maturity", "Value Model", "Priority", "Sensitivity", "Reconciliation", "Sources"]
+SHEETS = ["README", "Assumptions", "Headroom", "Maturity", "Value Model", "Priority", "Sensitivity", "Audit Trail", "Uncertainty", "Model Checks", "Delivery Sequence",
+          "Reconciliation", "Sources"]
 
 
 def load(cfg):

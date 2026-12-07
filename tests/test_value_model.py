@@ -6,8 +6,14 @@ from core.data import COMPANIES, USE_CASES
 from core.model import Config, npv, payback_months, sensitivity, simple_roi, value_case
 
 # Ally Financial with 50,000 employees in scope: the build-cost size factor is exactly 1.
-# Ally scores are all 3 where assessed and the placeholder is 3 where not, so feasibility = 60 for every use case
+# Capability levels are pinned to 3 on every dimension (independent of the evidence data), so feasibility = 60 for every use case
 # and the readiness factor = 0.5 + 0.5 * 0.6 = 0.8.
+
+
+@pytest.fixture(autouse=True)
+def pinned_capability_levels(monkeypatch):
+    from core.data import DIM_KEYS
+    monkeypatch.setattr("core.model.scores_for", lambda company: {d: 3 for d in DIM_KEYS})
 
 
 def cfg(**kw):
@@ -161,10 +167,8 @@ def test_sensitivity_is_sorted_and_includes_headroom_and_global_drivers():
     assert (s["Swing ($M)"] >= 0).all()
 
 
-def test_lloyds_labour_cost_uses_dated_fx():
-    c = Config(company="Lloyds Banking Group")
-    assert c.g()["cost_per_hour"] == pytest.approx(45.70 * 1.2528, abs=0.01)
-    # changing the FX rate moves the converted Lloyds labour cost; US organisations are unaffected by FX
-    assert Config(company="Lloyds Banking Group", globals_={"fx_usd_per_gbp": 1.3}).g()["cost_per_hour"] == pytest.approx(45.70 * 1.3, abs=0.01)
-    assert Config(company="Capital One", globals_={"fx_usd_per_gbp": 1.3}).g()["cost_per_hour"] == 55.0
-    assert Config(company="Capital One").g()["cost_per_hour"] == 55.0
+def test_one_labour_cost_placeholder_for_every_organisation_and_no_currency_conversion():
+    for company in COMPANIES:
+        assert Config(company=company).g()["cost_per_hour"] == 55.0
+    assert "fx_usd_per_gbp" not in Config(company="Lloyds Banking Group").g()
+    assert Config(company="Lloyds Banking Group", globals_={"cost_per_hour": 61.0}).g()["cost_per_hour"] == 61.0

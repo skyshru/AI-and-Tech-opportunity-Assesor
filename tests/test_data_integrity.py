@@ -3,8 +3,8 @@ import re
 
 import pytest
 
-from core.assumptions import (ALL_ASSUMPTIONS, GLOBAL_ASSUMPTIONS, HEADROOM_PRIORS, USE_CASE_ASSUMPTIONS)
-from core.data import (COMPANIES, DIM_KEYS, KIND_LABEL, NOT_ASSESSED, SIGNAL_STATUS, SOURCES, USE_CASES)
+from core.assumptions import (ALL_ASSUMPTIONS, COST_PER_HOUR_SPEC, GLOBAL_ASSUMPTIONS, HEADROOM_PRIORS, USE_CASE_ASSUMPTIONS)
+from core.data import (ASSESSMENT_DATE, COMPANIES, DIM_KEYS, KIND_LABEL, NOT_ASSESSED, REVIEW_LABEL, SEARCH_DATE, SIGNAL_STATUS, SOURCES, USE_CASES)
 from core.evidence import KIND_WEIGHT, parse_pub
 
 COMPANY_NAMES = list(COMPANIES)
@@ -23,7 +23,9 @@ def test_source_records_are_complete(sid):
     assert s["kind"] in KIND_WEIGHT and s["kind"] in KIND_LABEL
     assert re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", s["published"]) if s["published"] else True
     parse_pub(s["published"])  # must not raise
-    assert s["accessed"] == "2026-12-06"
+    assert s["review"] in REVIEW_LABEL
+    assert s["accessed"] == (SEARCH_DATE if s["review"] == "summary" else ASSESSMENT_DATE)
+    assert s["note"], "every source needs a note on what it was used for or why it was not"
 
 
 @pytest.mark.parametrize("name", COMPANY_NAMES)
@@ -101,11 +103,44 @@ def test_headroom_priors_are_ordered_and_not_100_for_no_evidence():
     assert HEADROOM_PRIORS[SIGNAL_STATUS["none"]][1] < 1.0, "absence of evidence must not imply 100% headroom"
 
 
-def test_fx_assumption_is_dated_and_sourced():
-    fx = [a for a in GLOBAL_ASSUMPTIONS if a.key == "fx_usd_per_gbp"][0]
-    assert "2024-12" in fx.basis and "S30" in fx.basis
-    assert "S30" in SOURCES
+def test_no_unverified_fx_assumption_remains():
+    assert "fx_usd_per_gbp" not in {a.key for a in GLOBAL_ASSUMPTIONS}
+    assert "GBP" not in "".join(a.basis for a in GLOBAL_ASSUMPTIONS if a.key != "cost_per_hour")
 
 
-def test_headcount_corrected_for_capital_one():
-    assert COMPANIES["Capital One"]["employees"]["value"] == 52600
+def test_labour_cost_basis_cites_both_public_figures_and_says_it_is_a_judgement():
+    b = COST_PER_HOUR_SPEC.basis
+    assert "46.89" in b and "73.92" in b and "S31" in b and "judgement" in b and "S32" in b
+    assert "S31" in SOURCES and "73.92" in SOURCES["S31"]["note"]
+    assert SOURCES["S32"]["published"] == "2020-12-15" and "NOT used" in SOURCES["S32"]["note"]
+
+
+def test_headcounts_verified_against_primary_documents():
+    assert COMPANIES["Capital One"]["employees"]["value"] == 52600 and "Verified" in COMPANIES["Capital One"]["employees"]["status"]
+    assert COMPANIES["JPMorgan Chase"]["employees"]["value"] == 317233 and "Verified" in COMPANIES["JPMorgan Chase"]["employees"]["status"]
+    for name in ("Ally Financial", "Lloyds Banking Group"):
+        status = COMPANIES[name]["employees"]["status"]
+        assert "Verified" not in status and ("Not confirmed" in status or "Unresolved" in status)
+    for sid in ("S27", "S28"):
+        assert SOURCES[sid]["review"] == "full"
+
+
+def test_claims_that_could_not_be_traced_are_not_used_as_scored_evidence():
+    ally_tech = COMPANIES["Ally Financial"]["assessments"]["tech"]
+    assert ally_tech["score"] is None and "two-thirds" in ally_tech["rationale"]
+    assert not any("two-thirds" in e["text"] for e in ally_tech["evidence"])
+    # the 'banned GenAI' statement is attributed to the article that contains it, not to American Banker
+    for e in COMPANIES["Ally Financial"]["assessments"]["gov"]["evidence"]:
+        if "Banned employee use" in e["text"]:
+            assert e["sources"] == ["S18"]
+    # unverified secondary claims are context only
+    for e in COMPANIES["Lloyds Banking Group"]["assessments"]["ai"]["evidence"]:
+        if "S22" in e["sources"]:
+            assert e["relevance"] == "indirect" and e["verify"]
+
+
+def test_primary_source_findings_are_reflected_in_scores():
+    assert COMPANIES["JPMorgan Chase"]["assessments"]["gov"]["score"] == 2
+    assert COMPANIES["Ally Financial"]["assessments"]["adoption"]["score"] == 4
+    assert COMPANIES["Lloyds Banking Group"]["signals"]["uc1"][0] == "pilot"
+    assert COMPANIES["Ally Financial"]["signals"]["uc2"][0] == "live"

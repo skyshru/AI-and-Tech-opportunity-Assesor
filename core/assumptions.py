@@ -71,11 +71,6 @@ GLOBAL_ASSUMPTIONS: list[Assumption] = [
                "Feasibility is also shown as a range using this level +/- 1.",
                "level (1-5)", 3, 1, 5, 1, HEURISTIC,
                "Neutral midpoint of the 1-5 rubric. It is not a finding about the organisation."),
-    Assumption("fx_usd_per_gbp", "USD per GBP",
-               "Exchange rate used to convert the GBP labour-cost anchor for Lloyds Banking Group into USD.",
-               "USD per GBP", 1.2528, 1.0, 1.6, 0.01, PUBLIC_FACT,
-               "Federal Reserve H.10 release dated 2024-12-30, rate for 2024-12-24 (source S30). A single-day rate, "
-               "not an annual average; update for a different date."),
 ]
 
 # ---------------------------------------------------------------- per-company labour cost
@@ -84,10 +79,11 @@ COST_PER_HOUR_SPEC = Assumption(
     "cost_per_hour", "Loaded cost per productive hour",
     "Salary, benefits and employer costs per hour actually worked. Used to value released staff time.",
     "USD per hour", COST_PER_HOUR_DEFAULT_USD, 25.0, 120.0, 1.0, ANALYST,
-    "Analyst assumption. Context: BLS reports private-industry compensation of $44.67 per hour worked for all industries "
-    "(Dec 2024, source S31); a finance-sector figure was not retrieved, so $55 is a judgement for a financial-services "
-    "knowledge-worker mix. For Lloyds the default is the ONS financial-and-insurance labour cost of GBP 45.70 per hour "
-    "(source S32; reference period not confirmed) converted at the USD per GBP rate.")
+    "Analyst judgement bracketed by two public figures from BLS Employer Costs for Employee Compensation, June 2026 (source S31): $46.89 per hour worked "
+    "for all private industry and $73.92 for finance and insurance. $55 sits between them because the staff in scope (operations, contact-centre, IT service desk) "
+    "are not the sector average, which includes senior and specialist roles. It is a judgement, not a sourced figure for these roles; replace it with the organisation's "
+    "own loaded cost. Applied to every organisation: no current UK financial-sector labour cost was found (the ONS series, source S32, was discontinued and its last "
+    "figure is from 2020), so Lloyds Banking Group uses the same placeholder in USD and no currency conversion is applied.")
 
 # ---------------------------------------------------------------- per use case
 _P = PLACEHOLDER

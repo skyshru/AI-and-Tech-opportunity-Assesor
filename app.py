@@ -1,15 +1,21 @@
 """TechValue Lens - independent technology decision-support application (Streamlit)."""
+import dataclasses
+import json
+
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
 from core.assumptions import (COST_PER_HOUR_SPEC, HEADROOM_BASIS, SCENARIOS, USE_CASE_ASSUMPTIONS)
-from core.data import (COMPANIES, DIM_KEYS, DIM_LABEL, KIND_LABEL, LEVELS, NOT_ASSESSED, RUBRIC, SOURCES, USE_CASES)
+from core.audit import audit_trail, feasibility_audit, model_checks, score_traceability
+from core.uncertainty import DEFAULT_BAND, DEFAULT_N, DEFAULT_SEED, break_evens, simulate
+from core.data import (COMPANIES, DIM_KEYS, DIM_LABEL, KIND_LABEL, LEVELS, NOT_ASSESSED, REVIEW_LABEL, RUBRIC, SOURCES, USE_CASES)
 from core.export import build_workbook
 from core.model import (BASES, BUILD_REFERENCE_EMPLOYEES, DEFAULT_WEIGHTS, Config, assumption_register, confidence_for,
                         feasibility_detail, headroom_prior, key_driver, maturity_summary, maturity_table, priority,
-                        rank_under_weightings, roadmap, scores_for, sensitivity, value_case, value_table)
+                        rank_under_weightings, scores_for, sensitivity, value_case, value_table)
+from core.roadmap import EXTRA_DEPENDENCIES, roadmap, slip_impact
 
 PRODUCT = "TechValue Lens"
 TAGLINE = "Understanding the value behind technology investments."
@@ -136,30 +142,43 @@ with st.sidebar.expander("Advanced settings"):
     gl["integration_pct"] = st.slider("Integration and change cost", 0.0, 1.0, 0.25, 0.05, key="g_int")
     gl["run_floor_pct"] = st.slider("Minimum annual run cost", 0.05, 0.5, 0.15, 0.01, key="g_run")
     gl["weeks_per_year"] = st.slider("Productive weeks per year", 40, 52, 46, 1, key="g_weeks")
-    if C["currency"] == "GBP":
-        gl["fx_usd_per_gbp"] = st.number_input("USD per GBP", 1.0, 1.6, 1.2528, 0.01, key="g_fx",
-                                               help="Federal Reserve H.10, rate for 24 Dec 2024 (source S30). Single-day rate.")
-    else:
-        gl["fx_usd_per_gbp"] = 1.2528
 
 # page-specific widgets (pages 4 and 5) are mirrored into a store so their values apply on every page
 store = st.session_state.setdefault("store", {})
 for key in list(st.session_state.keys()):
-    if key.startswith(("p_", "w_", "h_")):
+    if key.startswith(("p_", "w_", "h_", "s_")):
         store[key] = st.session_state[key]
 
 params = {uc: {a.key: store[f"p_{uc}_{a.key}"] for a in lst if f"p_{uc}_{a.key}" in store} for uc, lst in USE_CASE_ASSUMPTIONS.items()}
 headroom = {uc: store[f"h_{company}_{uc}"] for uc in USE_CASES if f"h_{company}_{uc}" in store}
 weights = {k: store.get(f"w_{k}", v) for k, v in DEFAULT_WEIGHTS.items()}
 
+DEP_LABEL_TO_KEY = {v[0]: k for k, v in EXTRA_DEPENDENCIES.items()}
+extra_deps = [DEP_LABEL_TO_KEY[x] for x in store.get("s_extra", []) if x in DEP_LABEL_TO_KEY]
+
 cfg = Config(company=company, employees=int(employees), scenario=scenario, globals_=gl, params=params, headroom=headroom,
-             weights=weights, basis=basis)
+             weights=weights, basis=basis, max_parallel=int(store.get("s_max_parallel", 2)), extra_deps=extra_deps)
 prio, weight_msg = priority(cfg)
 vtab = value_table(cfg)
 summary = maturity_summary(company)
 
+
+@st.cache_data(show_spinner="Running 1,000 assumption draws...")
+def cached_simulation(key: str, _cfg: Config):
+    """Seeded Monte Carlo over assumption ranges. The key (all inputs) controls caching; the Config itself is not hashed."""
+    return simulate(_cfg)
+
+
+sim_key = json.dumps(dataclasses.asdict(cfg), sort_keys=True, default=str)
+
+
+@st.cache_data(show_spinner=False)
+def cached_workbook(key: str, _cfg: Config) -> bytes:
+    """The Excel appendix is rebuilt only when an input changes, not on every interaction."""
+    return build_workbook(_cfg)
+
 st.sidebar.markdown("---")
-st.sidebar.download_button("⬇ Download Excel appendix", build_workbook(cfg),
+st.sidebar.download_button("⬇ Download Excel appendix", cached_workbook(sim_key, cfg),
                            file_name=f"TechValue_Lens_{company.replace(' ', '_')}_appendix.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            help="Uses the same organisation, scope, scenario and assumptions as the screen.")
@@ -167,8 +186,9 @@ st.sidebar.download_button("⬇ Download Excel appendix", build_workbook(cfg),
 st.markdown(f'<div class="hero"><h1>{company}</h1><p>{C["segment"]} · {C["hq"]} · {C["ticker"]} · Scenario: <b>{scenario}</b> · '
             f'Value basis: <b>{basis_label}</b> · All values in USD</p></div>', unsafe_allow_html=True)
 if C["currency"] == "GBP":
-    st.caption("Lloyds Banking Group reports in GBP. Its labour-cost anchor is GBP 45.70 per hour (ONS, period unconfirmed), converted at the "
-               "USD per GBP rate in Advanced settings (Federal Reserve H.10, 24 Dec 2024). Technology costs are modelled in USD.")
+    st.caption("Lloyds Banking Group reports in GBP. All model values here are in USD with no currency conversion: no current sourced UK labour-cost figure or verified "
+               "exchange rate was available, so the labour-cost and technology-cost assumptions are the same USD placeholders used for the US organisations. "
+               "Treat Lloyds' absolute values as indicative only.")
 
 
 # ================================================================== 1 DECISION BRIEF
@@ -221,6 +241,29 @@ def page_brief():
     fig.update_layout(barmode="group", title="3-year NPV by opportunity (USD millions). Capacity value is not cash.",
                       xaxis_title="USD millions")
     st.plotly_chart(style_fig(fig, 380), use_container_width=True)
+
+    st.subheader("How certain is this?")
+    sim = cached_simulation(sim_key, cfg)
+    s = sim["summary"]
+    st.caption(f"{sim['n']:,} draws: every assumption varied at once (±{DEFAULT_BAND:.0%} around its current value; headroom across its evidence-based "
+               "range). This shows sensitivity to assumption uncertainty. It is not a statistical confidence interval.")
+    st.dataframe(s[["Use case", "Base-case rank", "Base-case NPV ($M)", "NPV P10 ($M)", "NPV P90 ($M)", "Probability NPV > 0",
+                    "Probability ranked #1", "Probability in top 3"]], hide_index=True, use_container_width=True, column_config={
+        "Base-case NPV ($M)": st.column_config.NumberColumn(format="%.1f"), "NPV P10 ($M)": st.column_config.NumberColumn(format="%.1f"),
+        "NPV P90 ($M)": st.column_config.NumberColumn(format="%.1f"),
+        "Probability NPV > 0": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.0f%%"),
+        "Probability ranked #1": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.0f%%"),
+        "Probability in top 3": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.0f%%")})
+    lead = s.iloc[0]
+    st.markdown(f"**{lead['Use case']}** is ranked #1 in {lead['Probability ranked #1']:.0%} of draws and has a positive NPV in "
+                f"{lead['Probability NPV > 0']:.0%}. " + ("The top rank is stable under these assumption ranges."
+                                                          if lead["Probability ranked #1"] >= 0.6 else
+                                                          "The top rank is **not** stable: treat the first two or three as a shortlist, not a single answer."))
+    top_uc = prio.iloc[0]["uc"]
+    be = break_evens(cfg, top_uc, 3)
+    st.markdown(f"**What would need to be true for {prio.iloc[0]['Use case']}** (one assumption at a time):")
+    for _, r in be.iterrows():
+        st.markdown(f"- {r['Reading']}")
 
     st.subheader("What would change this answer")
     a, b = st.columns(2)
@@ -374,6 +417,11 @@ def page_portfolio():
                          color_discrete_map={"Assessed": UC_COLOR[uc], "Placeholder (not assessed)": "#c3c2b7"},
                          title=f"Feasibility contributions (total {df['Points'].sum():.0f} / 100)")
             st.plotly_chart(style_fig(fig, 300), use_container_width=True, key=f"fit_{uc}")
+            fa = feasibility_audit(company, uc, g["assumed_level"])
+            st.markdown("**Feasibility audit: where each point comes from**")
+            st.dataframe(fa, hide_index=True, use_container_width=True, column_config={
+                "Weight": st.column_config.NumberColumn(format="%.3f"), "Points": st.column_config.NumberColumn(format="%.1f")})
+            st.caption(f"Total {fa['Points'].sum():.1f} / 100. 'Placeholder' rows use the placeholder level because the dimension was not assessed.")
 
 
 # ================================================================== 4 ECONOMICS & SCENARIOS
@@ -382,8 +430,8 @@ def page_economics():
     help_box("A three-year indicative business case for each opportunity. Benefits are split into <b>cash savings</b> (money actually saved) and "
              "<b>redeployed capacity</b> (staff time moved to other work, not a cash saving). Costs are one-off build and integration plus yearly running "
              "cost. Everything is driven by the assumptions below, which you can change.")
-    t_assume, t_res, t_cash, t_scen, t_sens, t_form = st.tabs(
-        ["Assumptions", "Results", "Capacity vs cash", "Scenarios", "Sensitivity", "Formulas & method"])
+    t_assume, t_res, t_cash, t_scen, t_sens, t_unc, t_audit, t_form = st.tabs(
+        ["Assumptions", "Results", "Capacity vs cash", "Scenarios", "Sensitivity", "Uncertainty", "Calculation audit", "Formulas & method"])
 
     with t_assume:
         st.caption("Each assumption shows its type (public fact, analyst assumption or modelling heuristic) and basis in the tooltip. "
@@ -493,6 +541,72 @@ def page_economics():
                      hide_index=True, use_container_width=True)
         st.caption("One assumption moved at a time by ±20%, limited to its allowed range. A large swing means the result depends heavily on that assumption, "
                    "so it should be validated first.")
+        st.markdown("**Break-even values.** The value at which this opportunity's NPV crosses zero, holding everything else fixed.")
+        be = break_evens(cfg, pick, 6)
+        be_show = be[["Assumption", "Current", "Break-even", "Margin", "Reading"]].copy()
+        st.dataframe(be_show, hide_index=True, use_container_width=True, column_config={
+            "Current": st.column_config.NumberColumn(format="%.4g"), "Break-even": st.column_config.NumberColumn(format="%.4g"),
+            "Margin": st.column_config.NumberColumn(format="%.0f%%", help="Distance from the current value to the break-even, relative to the current value.")})
+        st.caption("A break-even close to the current value means the conclusion is fragile. 'NPV stays positive/negative across the whole allowed range' "
+                   "means that assumption alone cannot flip the sign.")
+
+    with t_unc:
+        sim = cached_simulation(sim_key, cfg)
+        s = sim["summary"]
+        st.markdown(f"**{sim['n']:,} draws, seed {sim['seed']}, {sim['n_varied']} assumptions varied together.** Each assumption is drawn from a triangular "
+                    f"distribution centred on its current value (range ±{sim['band']:.0%}, limited to its allowed range); headroom is drawn across its "
+                    "evidence-based prior range. The same seed always gives the same result.")
+        st.dataframe(s.drop(columns=["uc"]), hide_index=True, use_container_width=True, column_config={
+            "Base-case NPV ($M)": st.column_config.NumberColumn(format="%.1f"), "NPV P10 ($M)": st.column_config.NumberColumn(format="%.1f"),
+            "NPV median ($M)": st.column_config.NumberColumn(format="%.1f"), "NPV P90 ($M)": st.column_config.NumberColumn(format="%.1f"),
+            "Probability NPV > 0": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.0f%%"),
+            "Probability ranked #1": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.0f%%"),
+            "Probability in top 3": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.0f%%"),
+            "Median rank": st.column_config.NumberColumn(format="%.0f")})
+        fig = go.Figure()
+        for uc in USE_CASES:
+            fig.add_trace(go.Box(x=sim["npv"][uc], name=USE_CASES[uc]["short"], marker_color=UC_COLOR[uc], boxpoints=False, orientation="h"))
+        fig.add_vline(x=0, line_dash="dot", line_color=MUTED)
+        fig.update_layout(title=f"NPV distribution across draws (USD millions; {basis_label.lower()})", xaxis_title="NPV, USD millions", showlegend=False)
+        st.plotly_chart(style_fig(fig, 380), use_container_width=True)
+        rk = pd.DataFrame({USE_CASES[uc]["short"]: sim["rank"][uc].value_counts(normalize=True).reindex([1, 2, 3, 4, 5], fill_value=0) for uc in USE_CASES}).T
+        fig = go.Figure()
+        for r_, col in zip([1, 2, 3, 4, 5], [NAVY, BLUE, "#86b6ef", "#c3c2b7", "#e1e0d9"]):
+            fig.add_bar(y=rk.index, x=rk[r_] * 100, name=f"Rank {r_}", orientation="h", marker_color=col)
+        fig.update_layout(barmode="stack", title="How often each opportunity takes each rank (% of draws)", xaxis_title="% of draws",
+                          yaxis=dict(autorange="reversed"))
+        st.plotly_chart(style_fig(fig, 340), use_container_width=True)
+        st.caption("Limits: assumptions are varied independently, so correlations (for example adoption and time saved moving together) are ignored; the bands "
+                   "are analyst-set; and nothing here captures errors in the model structure itself. Read it as a stress test of the assumptions, not a probability of real outcomes.")
+
+    with t_audit:
+        chk = model_checks(cfg)
+        icon = {"Pass": "✔ Pass", "Warn": "⚠ Warn", "Info": "ℹ Info"}
+        counts = chk["Status"].value_counts()
+        c1_, c2_, c3_ = st.columns(3)
+        c1_.markdown(kpi("Checks passed", str(counts.get("Pass", 0)), "reasonableness checks"), unsafe_allow_html=True)
+        c2_.markdown(kpi("Warnings", str(counts.get("Warn", 0)), "results that deserve a second look"), unsafe_allow_html=True)
+        c3_.markdown(kpi("Notes", str(counts.get("Info", 0)), "context to keep in mind"), unsafe_allow_html=True)
+        show_all = st.toggle("Show passed checks too", value=False, key="show_pass")
+        view = chk if show_all else chk[chk["Status"] != "Pass"]
+        view = view.assign(Status=view["Status"].map(icon))
+        st.dataframe(view, hide_index=True, use_container_width=True)
+        st.caption("Checks compare modelled results with simple bounds (for example released time as a share of staff) and, where a public figure exists, "
+                   "with that figure. They flag results to review; they do not prove the model correct.")
+
+        st.markdown("---")
+        pick_a = by_name[st.selectbox("Use case", list(by_name), key="audit_pick")]
+        trail = audit_trail(cfg, pick_a)
+        st.markdown(f"**Calculation trail, {USE_CASES[pick_a]['name']}, {scenario} scenario.** Every number from input to NPV, in order. Type shows where it "
+                    "comes from: public fact, analyst assumption, modelling heuristic or a calculation from earlier steps.")
+        sections = list(dict.fromkeys(trail["Section"]))
+        chosen = st.multiselect("Sections", sections, default=sections, key="audit_sections")
+        tv = trail[trail["Section"].isin(chosen)].drop(columns=["Key"])
+        st.dataframe(tv, hide_index=True, use_container_width=True, column_config={
+            "Value": st.column_config.NumberColumn(format="%.4g"), "Step": st.column_config.NumberColumn(width="small"),
+            "Basis": st.column_config.TextColumn(width="large")})
+        st.download_button("⬇ Download this trail (CSV)", trail.to_csv(index=False).encode("utf-8"),
+                           file_name=f"TechValue_Lens_{company.replace(' ', '_')}_{pick_a}_audit_trail.csv", mime="text/csv")
 
     with t_form:
         g = cfg.g()
@@ -593,26 +707,86 @@ def page_ranking():
 # ================================================================== 6 DELIVERY SEQUENCE
 def page_sequence():
     st.header("Delivery Sequence")
-    help_box("An indicative order of work built from the findings on the earlier pages. <b>This is a rules-based planning heuristic, not an optimised "
-             "schedule.</b> Opportunities with positive NPV are scheduled in priority order. If a needed capability is below the required level, a foundation "
-             "workstream comes first. If it could not be assessed, a short internal validation step comes first.")
-    cfg.max_parallel = st.slider("Maximum use-case pilots running at once", 1, 3, 2, 1, key="max_parallel")
+    help_box("An indicative order of work built from the findings on the earlier pages, shown as a <b>dependency graph</b>. Each workstream has predecessors "
+             "that must finish first, so the plan shows what is on the <b>critical path</b> (any slip moves the end date) and how much <b>slack</b> the rest has. "
+             "<b>This is a rules-based planning heuristic, not an optimised schedule.</b>")
+    c1, c2 = st.columns([1, 2])
+    c1.slider("Maximum use-case pilots running at once", 1, 3, int(store.get("s_max_parallel", 2)), 1, key="s_max_parallel",
+              help="A delivery-capacity limit. When it delays a pilot, the plan records which pilot it waited for.")
+    c2.multiselect("Optional planning dependencies (off by default)", list(DEP_LABEL_TO_KEY), default=store.get("s_extra", []), key="s_extra",
+                   help="Planning assumptions about reuse between use cases. They are not findings about any organisation. The successor starts only after the "
+                        "predecessor's pilot finishes. Ignored if the predecessor is already evidenced live at scale or not scheduled.")
     rm = roadmap(cfg, prio)
-    plan = rm["plan"]
-    st.caption("Rules: (1) only positive-NPV opportunities are scheduled; (2) gaps create foundation work, unknowns create validation; (3) a use case waits for its "
-               "foundations; (4) high-risk use cases (effective risk ≥ 3.5) pass a one-month governance gate; (5) parallel pilots are capped; "
-               "(6) scale follows a pilot only if success measures are met. Kick-off is assumed to be January 2027.")
+    plan, edges, summ = rm["plan"], rm["edges"], rm["summary"]
+    for n in summ["notes"]:
+        st.info(n)
     if plan.empty:
-        st.warning("No opportunity has a positive NPV on the current assumptions, so nothing is scheduled. Review the assumptions on page 4.")
+        st.warning("No opportunity has a positive NPV on the current assumptions and basis, so nothing is scheduled. Review the assumptions on page 4, "
+                   "or switch the value basis.")
     else:
-        fig = px.timeline(plan, x_start="Start", x_end="Finish", y="Workstream", color="Stage",
-                          color_discrete_map={"Validate": "#c3c2b7", "Build foundation": ORANGE, "Governance gate": VIOLET, "Pilot": BLUE, "Scale": AQUA},
-                          hover_data=["Owner", "Why here"])
-        fig.update_yaxes(autorange="reversed", title="")
-        fig.update_layout(legend_title_text="")
-        st.plotly_chart(style_fig(fig, 90 + 40 * len(plan)), use_container_width=True)
-        st.dataframe(plan[["Workstream", "Stage", "Owner", "Start month", "Duration (months)", "Depends on", "Key risk", "Success measure", "Why here"]],
-                     hide_index=True, use_container_width=True)
+        end_date = (pd.Timestamp("2027-01-01") + pd.DateOffset(months=summ["project_months"])).strftime("%b %Y")
+        k1, k2, k3 = st.columns(3)
+        k1.markdown(kpi("Plan length", f"{summ['project_months']} months", f"kick-off Jan 2027, complete {end_date}"), unsafe_allow_html=True)
+        k2.markdown(kpi("Critical tasks", f"{summ['n_critical']} of {summ['n_tasks']}", "zero slack: any slip moves the end date"), unsafe_allow_html=True)
+        k3.markdown(kpi("Held for re-testing", str(len(rm["held"])), "negative NPV on current assumptions"), unsafe_allow_html=True)
+        st.markdown("**Critical path:** " + " → ".join(summ["path"]))
+
+        order = list(plan["ID"])
+        ypos = {t: i for i, t in enumerate(order)}
+        stage_col = {"Validate": "#c3c2b7", "Build foundation": ORANGE, "Governance gate": VIOLET, "Pilot": BLUE, "Scale": AQUA}
+        fig = go.Figure()
+        for stg, col in stage_col.items():
+            d = plan[plan["Stage"] == stg]
+            if d.empty:
+                continue
+            fig.add_bar(y=[ypos[i] for i in d["ID"]], x=d["Duration (months)"], base=d["Start month"], orientation="h", name=stg, marker_color=col,
+                        marker_line_color=[INK if c else col for c in d["Critical"]], marker_line_width=[3 if c else 0 for c in d["Critical"]],
+                        width=0.6, customdata=d[["Slack (months)", "Owner", "Predecessors"]].to_numpy(),
+                        hovertemplate="%{customdata[1]}<br>Slack %{customdata[0]} months<br>After: %{customdata[2]}<extra></extra>")
+        by_id = plan.set_index("ID")
+        for _, e in edges.iterrows():
+            x0, x1 = by_id.loc[e["From"], "Finish month"], by_id.loc[e["To"], "Start month"]
+            soft = e["Type"] in ("Pilot-capacity limit", "Shared platform (planning assumption)")
+            fig.add_annotation(x=x1, y=ypos[e["To"]], ax=x0, ay=ypos[e["From"]], xref="x", yref="y", axref="x", ayref="y", showarrow=True,
+                               arrowhead=2, arrowsize=1, arrowwidth=1.2, arrowcolor=ORANGE if e["Type"] == "Pilot-capacity limit" else MUTED,
+                               opacity=0.9 if not soft else 0.7)
+        tickm = list(range(0, summ["project_months"] + 1, 3))
+        fig.update_layout(barmode="overlay", legend_title_text="")
+        fig.update_yaxes(autorange="reversed", tickvals=list(range(len(order))), ticktext=[f"{i}  {n}" for i, n in zip(plan["ID"], plan["Workstream"])], title="")
+        fig.update_xaxes(tickvals=tickm, ticktext=[(pd.Timestamp("2027-01-01") + pd.DateOffset(months=m)).strftime("%b %y") for m in tickm], title="")
+        st.plotly_chart(style_fig(fig, 110 + 34 * len(plan)), use_container_width=True)
+        st.caption("Bold outline = critical path (zero slack). Arrows show dependencies; orange arrows are pilot-capacity waits. Slack is relative to this schedule and "
+                   "its assumptions, not a statement about what is technically possible.")
+
+        st.subheader("Tasks, dependencies and slack")
+        show = plan[["ID", "Workstream", "Stage", "Owner", "Start month", "Duration (months)", "Slack (months)", "Critical", "Predecessors", "Dependency types",
+                     "Cost of delay ($M/month)", "Depends on", "Key risk", "Success measure", "Why here"]]
+        st.dataframe(show, hide_index=True, use_container_width=True, column_config={
+            "Cost of delay ($M/month)": st.column_config.NumberColumn(format="%.2f", help="Steady-state net benefit deferred by one month (selected basis). Indicative."),
+            "Critical": st.column_config.CheckboxColumn()})
+        st.caption("Dependency types: capability foundation (assessed gap), validation (capability not assessable from public evidence), governance gate, "
+                   "shared platform (optional planning assumption), pilot-capacity limit, scale after pilot.")
+
+        st.subheader("What if a task slips?")
+        names = {f"{r['ID']}  {r['Workstream']}": r["ID"] for _, r in plan.iterrows()}
+        w1, w2 = st.columns([2, 1])
+        pick = names[w1.selectbox("Task", list(names), key="slip_task")]
+        months = w2.slider("Slip (months)", 1, 12, 3, 1, key="slip_months")
+        imp = slip_impact(rm, pick, months)
+        m1, m2, m3 = st.columns(3)
+        m1.markdown(kpi("Plan length", f"{imp['old_end']} → {imp['new_end']} months", f"{imp['delta']:+d} months"), unsafe_allow_html=True)
+        m2.markdown(kpi("Slack of this task", f"{imp['slack_of_task']} months", "slip absorbed up to this much" if imp["slack_of_task"] else "on the critical path"),
+                    unsafe_allow_html=True)
+        m3.markdown(kpi("Value deferred (indicative)", money(imp["value_deferred_m"]), "scale start shift × steady-state monthly net benefit"), unsafe_allow_html=True)
+        if imp["delta"] == 0:
+            st.success(f"A {months}-month slip is absorbed by slack: the end date does not move.")
+        else:
+            st.warning(f"A {months}-month slip moves the end date by {imp['delta']} month(s).")
+        if not imp["moved"].empty:
+            st.dataframe(imp["moved"][["ID", "Workstream", "Stage", "Start month", "New start month", "Start shift (months)", "New finish month"]],
+                         hide_index=True, use_container_width=True)
+        st.caption("Value deferred is timing, not value lost, and uses the steady-state net benefit per month. Treat it as an order-of-magnitude indication of why critical "
+                   "tasks deserve attention.")
 
     st.subheader("How maturity findings, ranking and the plan connect")
     st.dataframe(rm["trace"], hide_index=True, use_container_width=True)
@@ -629,7 +803,15 @@ def page_evidence():
     st.header("Evidence & Assumptions")
     help_box("Everything behind the numbers: the assumption register, the sources with their type, date and independence, how each result is computed, "
              "and what this analysis cannot tell you.")
-    t1, t2, t3, t4 = st.tabs(["Assumption register", "Sources", "Method", "Limits & disclaimer"])
+    t1, t2, t_trace, t3, t4 = st.tabs(["Assumption register", "Sources", "Score traceability", "Method", "Limits & disclaimer"])
+    with t_trace:
+        st.markdown("Every capability level, with the confidence in it and the sources behind it. Filter to see where evidence is thin.")
+        tr = score_traceability()
+        f1, f2 = st.columns(2)
+        orgs = f1.multiselect("Organisation", list(COMPANIES), default=list(COMPANIES), key="trace_org")
+        confs = f2.multiselect("Evidence confidence", ["High", "Medium", "Low", "Not assessed"], default=["High", "Medium", "Low", "Not assessed"], key="trace_conf")
+        st.dataframe(tr[tr["Organisation"].isin(orgs) & tr["Evidence confidence"].isin(confs)], hide_index=True, use_container_width=True)
+        st.caption("Source IDs are explained on the Sources tab. 'Context-only' sources informed the discussion but were not used to award a level.")
     with t1:
         reg = assumption_register(cfg)
         scope = st.selectbox("Scope", ["All"] + list(reg["Scope"].unique()), key="reg_scope")
@@ -645,13 +827,13 @@ def page_evidence():
     with t2:
         df = pd.DataFrame([{"ID": k, "Source": v["title"], "Type": KIND_LABEL[v["kind"]], "Origin group": v["origin"],
                             "Published": v["published"] or "not verified", "Accessed": v["accessed"],
-                            "Full text read": "no (search summary)" if not v["full_text_reviewed"] else "yes", "Link": v["url"], "Note": v["note"]}
+                            "Reviewed": REVIEW_LABEL[v["review"]], "Link": v["url"], "Note": v["note"]}
                            for k, v in SOURCES.items()])
         st.dataframe(df, hide_index=True, use_container_width=True,
                      column_config={"Link": st.column_config.LinkColumn("Link", display_text="open")})
         st.caption("Sources with the same origin group report the same announcement or story and count as one when assessing confidence. "
-                   "Publication dates are shown only where they could be read from the source or its URL. Search-result summaries, not full documents, were reviewed; "
-                   "read the primary documents before relying on a figure.")
+                   "Publication dates are shown only where they could be read from the source or its URL. The Reviewed column shows whether a source was read in full, partly read or known only from a search summary; "
+                   "read the primary documents before relying on a figure. The full record of what was checked is in docs/verification_log.md.")
     with t3:
         st.markdown("""
 **1. Capability levels.** Seven dimensions are scored on a written 1-5 rubric using integers only. A level is awarded when public sources directly support it; each score records
@@ -670,6 +852,10 @@ evidence of a capability does not show it is absent.
 **5. Economics.** See the Formulas tab on page 4: capacity released, conversion to cash savings or redeployed capacity, one-off and running costs, NPV, undiscounted ROI and payback.
 
 **6. Ranking and delivery sequence.** Weighted scoring (page 5) and a rules-based sequencing heuristic (page 6). Neither is an optimisation.
+
+**7. Validation and uncertainty.** The Calculation audit tab lists every step from input to NPV with its type and basis, plus reasonableness checks. Sensitivity moves one
+assumption at a time; break-even finds the value at which NPV crosses zero; the Uncertainty tab varies all assumptions together over a seeded Monte Carlo and reports
+how often each opportunity is positive, first and in the top three.
 """)
     with t4:
         st.markdown("""
@@ -678,9 +864,10 @@ evidence of a capability does not show it is absent.
 - Operating volumes (tickets, documents, cloud spend, contact-centre staff) and unit costs are **analyst placeholders**, not company-reported figures.
 - Headcount for Ally Financial and Lloyds Banking Group comes from third-party aggregators (Lloyds sources conflict); confirm in the annual reports.
 - Time saved is not all cashable. Cash savings and redeployed capacity are reported separately for that reason.
-- Several sources are vendor- or company-authored. Only search-result summaries were reviewed, not full documents.
+- Several sources are vendor- or company-authored. Each source's review status is on the Sources tab: some were read in full, some only in part, and some only as search-result summaries.
 - Results show relative order and order of magnitude under stated assumptions. No accuracy, forecast or realised saving is claimed.
-- This is a deterministic analytical model. It does not use machine learning or a language model to produce its numbers.
+- Monte Carlo ranges are analyst-set, assumptions are drawn independently, and the model structure itself is not tested by them. They are a stress test of assumptions, not probabilities of real outcomes.
+- This is a deterministic analytical model plus a seeded simulation. It does not use machine learning or a language model to produce its numbers.
 """)
         st.info(DISCLAIMER)
 

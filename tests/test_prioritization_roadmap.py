@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 
 from core.data import COMPANIES, USE_CASES
-from core.model import (DEFAULT_WEIGHTS, Config, normalise_weights, priority, priority_table, rank_under_weightings, roadmap,
-                        value_table)
+from core.model import DEFAULT_WEIGHTS, Config, normalise_weights, priority, priority_table, rank_under_weightings, value_table
+from core.roadmap import roadmap
 
 NUMERIC = ["Priority score", "Value score", "Feasibility score", "Risk score", "Speed score"]
 
